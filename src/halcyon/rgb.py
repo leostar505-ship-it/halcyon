@@ -353,7 +353,7 @@ class Lights:
         return tweaks.get(name)
 
     def show(self, level):
-        if self.enabled():
+        if self.enabled() and not self.config.get("silent_mode"):
             self.q.put(("show", level))
 
     def restore(self):

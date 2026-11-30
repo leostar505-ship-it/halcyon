@@ -26,6 +26,7 @@ MODELS = {
     "medium.en": ("ggml-medium.en.bin", 1530),
     "small.en": ("ggml-small.en.bin", 470),
     "base.en": ("ggml-base.en.bin", 142),
+    "tiny.en": ("ggml-tiny.en.bin", 75),
 }
 DICTATION_CHOICES = ["large-v3-q5_0", "large-v3", "large-v3-turbo", "large-v3-turbo-q5_0", "medium.en", "small.en"]
 WAKE_CHOICES = ["small.en", "base.en", "medium.en"]

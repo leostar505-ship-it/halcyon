@@ -174,6 +174,9 @@ class Server:
         self.config = config
         self.proc = None
 
+    def can_start(self):
+        return installed() and server_script() is not None
+
     def running(self):
         return self.proc is not None and self.proc.poll() is None
 

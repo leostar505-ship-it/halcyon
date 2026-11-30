@@ -66,6 +66,8 @@ class Cues:
         self.lock = threading.Lock()
 
     def play(self, name):
+        if self.config.get("resource_saver") and self.config.get("silent_mode"):
+            return
         if not self.config.get("cues_enabled") or name not in RECIPES or sys.platform != "win32":
             return
         try:

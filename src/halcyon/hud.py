@@ -57,8 +57,13 @@ class HudBridge(QObject):
         super().__init__()
         self._id = 0
         self._lock = threading.Lock()
+        self.gate = lambda: True
 
     def send(self, name, *args):
+        if self.gate():
+            self.call.emit(name, args)
+
+    def force(self, name, *args):
         self.call.emit(name, args)
 
     def job_add(self, text, state="run"):
@@ -72,7 +77,7 @@ class HudBridge(QObject):
         self.send("job_set", jid, text, state)
 
     def __getattr__(self, name):
-        if name.startswith("_") or name in ("call",):
+        if name.startswith("_") or name in ("call", "gate"):
             raise AttributeError(name)
 
         def fn(*args):

@@ -18,6 +18,7 @@ from . import EXPANSION, NAME, SHORT_VERSION
 from .brain import BrainError, ask_model, find_claude
 from .vendor import whispercpp as W
 from .voice_in import match_wake
+from . import modes as M
 
 STYLE = """
 QWidget { background: #070d18; color: #cfe8ff; font-family: 'Segoe UI'; font-size: 13px; }
@@ -201,8 +202,9 @@ class Meter(QWidget):
 
 
 class Panel(QWidget):
-    def __init__(self, config, voice, hud, controller, events, lights=None, chatterbox=None):
+    def __init__(self, config, voice, hud, controller, events, lights=None, chatterbox=None, modes=None):
         super().__init__()
+        self.modes = modes
         self.chatterbox = chatterbox
         self.lights = lights
         self.hud_widget = hud
@@ -321,10 +323,38 @@ class Panel(QWidget):
             ev.addWidget(b)
         right.addWidget(row_label("Try an event", "h"))
         right.addLayout(ev)
+        right.addWidget(row_label("Modes", "h"))
+        mode_row = QHBoxLayout()
+        self.saver_box = QCheckBox("Resource saver")
+        self.saver_box.setToolTip("Swaps Chatterbox for the lighter Kokoro voice and uses smaller speech models")
+        self.saver_box.setChecked(bool(self.config.get("resource_saver")))
+        self.silent_box = QCheckBox("Silent mode")
+        self.silent_box.setToolTip("No HUD and no light changes, only the small screen")
+        self.silent_box.setChecked(bool(self.config.get("silent_mode")))
+        self.saver_box.toggled.connect(lambda on: self.modes and self.modes.set(resource_saver=on))
+        self.silent_box.toggled.connect(lambda on: self.modes and self.modes.set(silent_mode=on))
+        mode_row.addWidget(self.saver_box)
+        mode_row.addWidget(self.silent_box)
+        mode_row.addStretch(1)
+        right.addLayout(mode_row)
+        self.mode_note = row_label(M.describe(self.config), "sub")
+        self.mode_note.setWordWrap(True)
+        right.addWidget(self.mode_note)
+        if self.modes is not None:
+            self.modes.subscribe(self.sync_modes)
         body.addLayout(right, 2)
         lay.addLayout(body, 1)
         self.add_chat("Halcyon", "Ready.")
         return w
+
+    def sync_modes(self, sv, sl):
+        for box, v in ((self.saver_box, sv), (self.silent_box, sl)):
+            if box.isChecked() != v:
+                box.blockSignals(True)
+                box.setChecked(v)
+                box.blockSignals(False)
+        self.mode_note.setText(M.describe(self.config))
+        QTimer.singleShot(3000, self.refresh_voice)
 
     def talk(self):
         self.controller.on_wake()
@@ -847,7 +877,7 @@ class Panel(QWidget):
         srv = W.find_server()
         self.v_whisper.setText("Speech engine: %s" % (srv if srv else "not found (the installer includes it)"))
         self.v_whisper.setStyleSheet("color:%s;" % ("#4ade80" if srv else "#ffb84d"))
-        names = {self.config.get("wake_model"), self.config.get("command_model")}
+        names = set(M.whisper_models(self.config))
         have = []
         for n in sorted(names):
             try:
@@ -856,6 +886,23 @@ class Panel(QWidget):
                 have.append("%s: unknown" % n)
         self.v_model.setText("Models: " + ",  ".join(have))
         self.v_tts.setText("Voice: checking...")
+
+        engine = M.tts_engine(self.config)
+        if engine is None:
+            self.v_tts.setText("Voice: off (resource saver and silent mode are both on)")
+            return
+        if engine == "kokoro":
+            def kjob():
+                from . import kokoro_setup as K
+                try:
+                    with urllib.request.urlopen(self.config.get("kokoro_url") + "/health", timeout=1.5):
+                        pass
+                    self.bus.voice.emit("tts", "Voice: Kokoro (%s) is running on the CPU (resource saver)" % self.config.get("kokoro_voice"))
+                except Exception:
+                    state = "installed, starting" if K.installed() else "installing or not installed yet"
+                    self.bus.voice.emit("tts", "Voice: Kokoro is %s, Windows voice is used until it's ready" % state)
+            self.run(kjob)
+            return
 
         def job():
             from . import chatterbox_setup as CB

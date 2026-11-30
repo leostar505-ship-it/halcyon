@@ -136,7 +136,7 @@ def test_lights_flow():
 
     class Cfg:
         def get(self, k):
-            return {"rgb_enabled": True, "rgb_brightness": 50, "rgb_default": [30, 80, 255], "rgb_tweaks": {}}[k]
+            return {"rgb_enabled": True, "silent_mode": False, "rgb_brightness": 50, "rgb_default": [30, 80, 255], "rgb_tweaks": {}}[k]
 
     fb = FakeBackend()
     lights = rgb.Lights(Cfg(), govee=fb)
@@ -155,7 +155,7 @@ def test_lights_refresh():
 
     class Cfg:
         def get(self, k):
-            return {"rgb_enabled": True, "rgb_brightness": 100, "rgb_default": [10, 20, 30], "rgb_tweaks": {}}[k]
+            return {"rgb_enabled": True, "silent_mode": False, "rgb_brightness": 100, "rgb_default": [10, 20, 30], "rgb_tweaks": {}}[k]
 
     class Resettable(FakeBackend):
         resets = 0

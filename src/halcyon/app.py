@@ -106,10 +106,15 @@ def main(argv=None):
     controller.attach_listener(listener)
     from .chatterbox_setup import Server as ChatterboxServer, installed as chatterbox_installed
     chatterbox = ChatterboxServer(config)
+    from .kokoro_setup import Server as KokoroServer
+    from .modes import Modes
+    kokoro = KokoroServer(config)
+    hud.bridge.gate = lambda: not config.get("silent_mode")
+    modes = Modes(config, hud=hud.bridge, lights=lights, listener=listener, chatterbox=chatterbox, kokoro=kokoro,
+                  on_status=bridge.status.emit)
+    controller.modes = modes
     if not selftest:
         threading.Thread(target=voice.warm_up, daemon=True).start()
-    if not selftest and chatterbox_installed():
-        threading.Thread(target=chatterbox.start, daemon=True).start()
     webhook_server = WebhookServer(config, controller.on_webhook, on_status=bridge.status.emit)
 
     def talk():
@@ -122,6 +127,16 @@ def main(argv=None):
     act("Cancel current task", controller.cancel)
     menu.addSeparator()
     mute = act("Mute voice", lambda on: voice.set_muted(on), True, voice.muted)
+    saver_act = act("Resource saver", lambda on: modes.set(resource_saver=on), True, bool(config.get("resource_saver")))
+    silent_act = act("Silent mode", lambda on: modes.set(silent_mode=on), True, bool(config.get("silent_mode")))
+
+    def sync_mode_menu(sv, sl):
+        for a, v in ((saver_act, sv), (silent_act, sl)):
+            if a.isChecked() != v:
+                a.blockSignals(True)
+                a.setChecked(v)
+                a.blockSignals(False)
+    modes.subscribe(sync_mode_menu)
     sub = menu.addMenu("Test webhook")
     for key in SAMPLE_EVENTS:
         a = QAction(key.capitalize(), sub)
@@ -138,7 +153,7 @@ def main(argv=None):
     def open_panel():
         if not panel_holder:
             from .panel import Panel
-            p = Panel(config, voice, hud, controller, SAMPLE_EVENTS, lights, chatterbox)
+            p = Panel(config, voice, hud, controller, SAMPLE_EVENTS, lights, chatterbox, modes)
             bridge.status.connect(p.note)
             panel_holder.append(p)
         panel_holder[0].show()
@@ -221,7 +236,7 @@ def main(argv=None):
     else:
         screen.start()
         webhook_server.start()
-        listener.start()
+        threading.Thread(target=modes.apply, args=(True,), daemon=True).start()
         tray.showMessage(NAME, "Running. Say \"hal-see-on\" or press %s." % config.get("hotkey").upper(),
                          QSystemTrayIcon.Information, 4000)
     code = app.exec()
@@ -230,7 +245,7 @@ def main(argv=None):
         trace.flush()
         os._exit(0)
     def shut():
-        for fn in (hotkey.stop if hotkey else None, listener.stop, screen.stop, webhook_server.stop, chatterbox.stop, voice.stop):
+        for fn in (hotkey.stop if hotkey else None, listener.stop, screen.stop, webhook_server.stop, chatterbox.stop, kokoro.stop, voice.stop):
             if fn is None:
                 continue
             try:
@@ -241,10 +256,11 @@ def main(argv=None):
     worker = threading.Thread(target=shut, daemon=True)
     worker.start()
     worker.join(4)
-    try:
-        chatterbox.stop()
-    except Exception:
-        pass
+    for srv in (chatterbox, kokoro):
+        try:
+            srv.stop()
+        except Exception:
+            pass
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)

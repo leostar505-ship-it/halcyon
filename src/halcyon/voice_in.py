@@ -6,6 +6,7 @@ import time
 
 import numpy as np
 
+from . import modes
 from .vendor import whispercpp as W
 
 CHUNK = 1600
@@ -82,15 +83,21 @@ class Listener:
     def start(self):
         if self.thread is not None:
             return
-        self.stop_flag.clear()
-        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.stop_flag = threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(self.stop_flag,), daemon=True)
         self.thread.start()
 
-    def stop(self):
+    def stop(self, wait=0):
         self.stop_flag.set()
+        t = self.thread
+        if t is not None and wait and t is not threading.current_thread():
+            t.join(wait)
+        self.thread = None
+        self.engine_ok = False
 
     def request_dictation(self):
-        self.dictate_requested = True
+        if self.thread is not None:
+            self.dictate_requested = True
 
     def wait_answer(self, timeout):
         while not self.answers.empty():
@@ -106,15 +113,16 @@ class Listener:
         finally:
             self.answer_wanted = False
 
-    def _chunks(self):
+    def _chunks(self, flag):
         import sounddevice as sd
         with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK) as stream:
-            while not self.stop_flag.is_set():
+            while not flag.is_set():
                 data, _ = stream.read(CHUNK)
                 yield bytes(data)
 
     def _prepare(self):
-        names = {self.config.get("wake_model"), self.config.get("command_model")}
+        wake_name, talk_name = modes.whisper_models(self.config)
+        names = {wake_name, talk_name}
         for name in names:
             if name not in W.MODELS:
                 raise W.WhisperError("Unknown Whisper model %s" % name)
@@ -125,28 +133,36 @@ class Listener:
         if not exe:
             raise W.WhisperError("The Whisper program was not found.")
         gpu = bool(self.config.get("use_gpu"))
-        wake = W.Server(exe, W.model_path(self.config.get("wake_model")), gpu)
+        wake = W.Server(exe, W.model_path(wake_name), gpu)
         wake.extra = {"prompt": "Halcyon."}
-        if self.config.get("command_model") == self.config.get("wake_model"):
+        if talk_name == wake_name:
             talk = wake
         else:
-            talk = W.Server(exe, W.model_path(self.config.get("command_model")), gpu)
+            talk = W.Server(exe, W.model_path(talk_name), gpu)
             talk.extra = {"prompt": "Halcyon."}
         wake.start()
         if talk is not wake:
             talk.start()
         self.engine_gpu = bool(wake.used_gpu)
-        self.on_status("Speech recognition running on the %s." % ("GPU" if wake.used_gpu else "CPU"))
+        self.on_status("Speech recognition running on the %s (%s)." % ("GPU" if wake.used_gpu else "CPU", ", ".join(sorted(names))))
         return wake, talk
 
-    def _run(self):
+    def _run(self, flag=None):
+        flag = flag or self.stop_flag
+        wake_srv = talk_srv = None
         try:
             self.on_status("Loading the voice engine...")
             wake_srv, talk_srv = self._prepare()
-            self.engine_ok = True
+            self.engine_ok = not flag.is_set()
             self.on_status("Listening for the wake word.")
         except Exception as exc:
             self.on_status("Voice engine problem: %s" % exc)
+            if self.thread is threading.current_thread():
+                self.thread = None
+            return
+        if flag.is_set():
+            for srv in {wake_srv, talk_srv}:
+                srv.stop()
             return
         wake_seg = W.Segmenter(end_quiet=5, min_voiced=4, max_chunks=50, preroll=5)
         talk_seg = W.Segmenter(end_quiet=6, min_voiced=2, max_chunks=MAX_COMMAND_CHUNKS, floor=120.0, preroll=5)
@@ -154,9 +170,9 @@ class Listener:
         deaf_until = 0.0
         words = self.config.get("wake_words")
         try:
-            chunks = self.source if self.source is not None else self._chunks()
+            chunks = self.source if self.source is not None else self._chunks(flag)
             for data in chunks:
-                if self.stop_flag.is_set():
+                if flag.is_set():
                     break
                 now = time.monotonic()
                 samples = np.frombuffer(data, dtype="<i2").astype(np.float64)
@@ -226,7 +242,7 @@ class Listener:
         except Exception as exc:
             self.on_status("Microphone problem: %s" % exc)
         finally:
-            for srv in {wake_srv, talk_srv}:
+            for srv in {wake_srv, talk_srv} - {None}:
                 try:
                     srv.stop()
                 except Exception:

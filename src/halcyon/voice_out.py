@@ -12,6 +12,8 @@ import wave
 
 import numpy as np
 
+from . import modes
+
 def split_chunks(text, first_max=45, max_chars=160):
     text = text.strip()
     sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", text) if x.strip()]
@@ -190,8 +192,7 @@ class Voice:
         self.muted = bool(config.get("voice_muted"))
         self.proc = None
         self.stop_flag = threading.Event()
-        self.chatterbox_ok = None
-        self.checked = 0.0
+        self.health = {}
         self.engine_name = "none"
         self.start_hook = None
         self.last_error = ""
@@ -221,20 +222,32 @@ class Voice:
             except Exception:
                 pass
 
-    def _chatterbox_up(self):
+    @property
+    def chatterbox_ok(self):
+        return self.health.get(self.config.get("chatterbox_url"), (None, 0.0))[0]
+
+    @chatterbox_ok.setter
+    def chatterbox_ok(self, value):
+        self.health[self.config.get("chatterbox_url")] = (value, time.monotonic())
+
+    def _server_up(self, url):
         now = time.monotonic()
-        if self.chatterbox_ok is not None and now - self.checked < (30 if self.chatterbox_ok else 3):
-            return self.chatterbox_ok
-        self.checked = now
+        ok, checked = self.health.get(url, (None, 0.0))
+        if ok is not None and now - checked < (30 if ok else 3):
+            return ok
         try:
-            with urllib.request.urlopen(self.config.get("chatterbox_url") + "/health", timeout=5):
-                self.chatterbox_ok = True
+            with urllib.request.urlopen(url + "/health", timeout=5):
+                ok = True
         except Exception as exc:
-            busy = self.chatterbox_ok is True and "timed out" in str(exc).lower()
+            busy = ok is True and "timed out" in str(exc).lower()
             if not busy:
-                self.chatterbox_ok = False
-                self.note("Chatterbox health check failed: %s" % exc)
-        return self.chatterbox_ok
+                ok = False
+                self.note("Voice server health check failed (%s): %s" % (url, exc))
+        self.health[url] = (ok, now)
+        return ok
+
+    def _chatterbox_up(self):
+        return self._server_up(self.config.get("chatterbox_url"))
 
     def note(self, text):
         self.last_error = text
@@ -251,20 +264,26 @@ class Voice:
             return
         self.stop_flag.clear()
         on_amp = on_amp or (lambda v: None)
+        engine = modes.tts_engine(self.config)
+        if engine is None:
+            self.engine_name = "off"
+            self.started()
+            return
         if self.muted:
             self._simulate(text, on_amp)
             return
-        if self._chatterbox_up():
+        url = modes.tts_url(self.config)
+        if self._server_up(url):
             for attempt in (1, 2):
                 try:
-                    self._speak_chatterbox(text, on_amp)
+                    self._speak_chatterbox(text, on_amp, url, engine)
                     return
                 except Exception as exc:
-                    self.note("Chatterbox speak failed (try %d): %s: %s" % (attempt, type(exc).__name__, exc))
+                    self.note("%s speak failed (try %d): %s: %s" % (engine, attempt, type(exc).__name__, exc))
                     if self.stop_flag.is_set():
                         return
                     time.sleep(0.4)
-            self.chatterbox_ok = False
+            self.health[url] = (False, time.monotonic())
         if sys.platform == "win32":
             try:
                 self._speak_sapi(text, on_amp)
@@ -290,9 +309,12 @@ class Voice:
             on_amp(.35 + .65 * abs(math.sin(n * 1.7)) * abs(math.sin(n * .63 + 1)))
             time.sleep(.09)
 
-    def _fetch_chatterbox(self, text):
-        req = urllib.request.Request(self.config.get("chatterbox_url") + "/tts",
-                                     data=json.dumps({"text": text}).encode(),
+    def _fetch_chatterbox(self, text, url=None, engine="chatterbox"):
+        body = {"text": text}
+        if engine == "kokoro":
+            body["voice"] = self.config.get("kokoro_voice")
+        req = urllib.request.Request((url or self.config.get("chatterbox_url")) + "/tts",
+                                     data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = ensure_pcm16(resp.read())
@@ -314,8 +336,8 @@ class Voice:
         need = remaining_chars / self.gen_cps - remaining_chars / self.speak_cps - first_audio
         return max(0.0, min(6.0, need))
 
-    def _speak_chatterbox(self, text, on_amp):
-        self.engine_name = "chatterbox"
+    def _speak_chatterbox(self, text, on_amp, url=None, engine="chatterbox"):
+        self.engine_name = engine
         first = split_chunks(text)[0]
         units = split_units(text[len(first):].strip()) if len(text) > len(first) else []
         slots = queue.Queue()
@@ -325,7 +347,7 @@ class Voice:
         def fetch_into(slot, part):
             t0 = time.monotonic()
             try:
-                slot["audio"] = self._fetch_chatterbox(part)
+                slot["audio"] = self._fetch_chatterbox(part, url, engine)
             except Exception as exc:
                 slot["err"] = exc
                 slot["done"].set()
@@ -434,7 +456,7 @@ class Voice:
         return proc
 
     def warm_up(self):
-        if sys.platform == "win32" and not self.muted:
+        if sys.platform == "win32" and not self.muted and not modes.voice_off(self.config):
             try:
                 self._sapi_start()
             except Exception:
